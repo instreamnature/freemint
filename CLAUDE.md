@@ -410,3 +410,257 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
   avslutas med TOS-drivrutinen aktiv. Orsak okänd.
 - Kosmetiskt: långa kommandon i bash-historiken kan skriva över prompten i
   Conholio (troligen radbrytning i sista kolumnen). Användaren lever med det.
+
+## IKBD-genomkoppling i FPGA:n (påbörjat 2026-11-09)
+
+- Mål: ett expansionskort fångar Falcons IKBD-linjer, så att ARM-sidan
+  senare kan injicera tangentbordsdata (USB HID → IKBD) via en UART i FPGA:n.
+- Kablage: kortets JP5 (1 = RX, 3 = TX, 5 = TX_ORIG) går med en rak
+  Micro-Lock-kabel till SV3 JP2 (1 = TX_ORIG, 3 = TX, 5 = RX), alltså stift
+  1 ↔ 5. Uppmätt 2026-11-13: 1↔5, 3↔3, 5↔1, alltså rätt.
+  Stift 2 i J18 på moderkortet är ett nyckelstift (ingen pinne, ingen
+  ledare), därför är det inte genomkopplat på IKBD-kortet.
+- Pinnar (samma på Z-turn V1 och V2, CN2 53/55/57): `f030_ikbd_tx` H16
+  (OUT, till Falcon via 74LCX245 som alltid är aktiv), `f030_ikbd_rx` H17
+  (IN, oanvänd än), `f030_ikbd_tx_orig` F19 (IN, från tangentbordet).
+  Portnamnen är samma som näten i Altium-schemat.
+- VHDL: `F:\VHDL\SV_no_cache_rev531\zt_main.tve` (genererar `zt_main.vhd`).
+  Två vippor på `axi_clk` (200 MHz, `clk_fpga_0`) under `ps_arm_regs_i`,
+  inneslutna av en kommentarsruta, så att TVE lägger dem i en gemensam
+  process. `REVISION` höjd till 305.
+- XDC i `F:\VHDL\mys-xc7z020-trd\...\constrs_1\new\`: pinnar i
+  `sv3_pins.xdc`, `ASYNC_REG` och false path i `clocks.xdc`. Syntes och
+  implementering ok, med bara de vanliga timingfelen på `clk_fpga_0` och
+  `ct60_clk_dcm`.
+- TVE-format: objekt `$TYP ... %TYP`, koordinater från övre vänstra hörnet.
+  Signaler kopplar till `objektindex<TAB>stiftindex`, där index räknas över
+  block, makron, kommentarer och embedded i filordning. Nya objekt läggs
+  före första `$VHDL_signal` så att befintliga index inte ändras.
+- Committat i SVN som r727 (2026-11-12). Rev 305 körs på SV3. Ej provat med kortet. Utan kortet påverkar
+  bitströmmen inte tangentbordet.
+- Nästa steg: prov med kort och kabel, därefter UART-mottagare,
+  injektor och arbiter, med data från `zt_ps_axi_types_wrapper`.
+
+## MOVE16-läsfel från FPGA-DDR (0x9F-området, 2026-11-20)
+
+- Hittat med `sys/xfs/sv3fs/test/sv3bench.tos` (testprogram för sv3fs,
+  ej committat). Skrivning med move.l och MOVE16 är felfri, och läsning
+  med move.l är felfri (omläsning med move.l ger 0 fel). Bara **läsning
+  med MOVE16 (burst)** ger fel.
+- Felbilden: en bit i ett ord i bursten får värdet från **nästa** ord.
+  Bara 0→1 i mätningarna, och det sista ordet (+C) blir aldrig fel. Andel
+  fel när biten är 0 och nästa ord har 1: bit 3 ≈51 %, bit 5 ≈45 %,
+  bit 1 och 2 ≈33 %, bit 0 ≈27 %, bit 6 och 8 ≈17–18 %, bit 4 ≈15 %,
+  bit 19, 17, 9 och 7 ≈1–2 %, övriga 0.
+- Mönstren 0/F/0/F och F/0/F/0, där alla bitar slår om samtidigt, gav
+  **inga** fel. Det tyder på att samtidigt switchande utgångar (SSO) gör
+  utgångarna långsammare och döljer felet.
+- **Tolkning: hold-fel på 060-sidan.** `addr_data` drivs från `data_o_p`
+  (stigande flank, `zturn_bus_interface.vhd` ~rad 1253 och `g_addr_data`).
+  Nästa ord i bursten hinner fram till 060 innan den samplat det
+  nuvarande.
+- Vivado (routed dcp, 2023.1), klocka till pinne från `data_o_p_reg[i]`:
+  - Bit 0–9 har registret i IOB (OLOGIC): min 3,79–3,91 ns, max
+    9,24–9,36 ns. Det är just de som får flest fel.
+  - Bit 10–31 har registret i SLICE: min 4,10–4,57 ns, max 10,47–11,38 ns.
+  - Alla pinnar är LVCMOS33, 8 mA, SLOW.
+- Constraint i `clocks.xdc` (rad ~154): `set_output_delay -clock
+  ct60_clk_dcm 0.000 [get_ports {addr_data[*]}]`. Ett enda värde, alltså
+  ingen meningsfull hold-kontroll. Timingrapporten visar 15 hold-fel på
+  ingångar (`tt[*]`, `addr_data[*]`, värst −0,158 ns) och ett setup-fel
+  på `addr_data[14]` (−0,034 ns).
+- Riktiga min/max för `addr_data` relativt `ct60_clk_input` vid
+  FPGA-pinnen:
+  - `-max = Tsu(060) + Dbuf_max + Dtr_max - Cclk_min`
+  - `-min = Dbuf_min + Dtr_min - Th(060) - Cclk_max`
+
+  Här är `Cclk` hur mycket senare BCLK når 060 än `ct60_clk` når FPGA:n,
+  och `Dbuf` är fördröjningen genom 74LCX245 på SV3. Tsu/Th tas från
+  MC68060UM kap. 12. Med Cclk = 0 går ekvationerna inte ihop, så 060
+  måste klocka flera ns senare än FPGA:n.
+- Användaren antog i simuleringen att CT60:ns klockchip (CDC937 eller
+  liknande) ger samma fasläge vid 060 och vid FPGA:n, och att LCX245 har
+  ett fast uppmätt värde. Klockchipet känner inte till fördröjningarna på
+  SV3-kortet.
+- **Nästa steg:**
+  1. Huvudmetod: svep fasen för `data_o_p` (och tristate-registren)
+     med fasta `CLKOUT_PHASE`-steg och mät felfrekvensen med sv3bench.
+     Gränserna där hold- och setup-fel börjar ger fönstret, och mitten
+     av fönstret väljs. BCLK vid 060 går inte att mäta: 060 täcks av en
+     kylfläns, SV3 täcker CT60 till höger, och undersidan är oåtkomlig.
+     Det som går att mäta är komponenterna framför 060 på CT60 och
+     ovansidan av SV3 (klocka nära FPGA:n, databit före och efter
+     LCX245). Det ger verklig fördröjning genom 245:an och klocka-till-pinne.
+     CT63-schemat (`F:\Backup\Hardware\CT60\CT63_schematics.pdf`, blad 1):
+     060CLK, SLTCLK (till expansionskontakten X3, där SV3 sitter),
+     ABECLK och SDRAM-klockorna kommer alla från IC3 CY2309SC-1H, en
+     nollfördröjningsbuffert (oscillator X8 → REF), utan serieresistorer.
+     Utgångarna har samma fas vid IC3:s pinnar (skevhet ≤ ~250 ps), så
+     klockorna mäts bäst vid IC3:s pinnar om den syns på ovansidan.
+     Skillnaden i ankomsttid beror bara på banlängder. SV3:s klocka går
+     dessutom via kontakten, så FPGA:n får sannolikt klockan *senare* än
+     060. Då kan klockskevhet ensam inte förklara hold-felet.
+     Baskortet (`F:\PCB\Projects\SuperVidel3_CT60_Zturn\`, netlistan
+     utläst ur PcbDoc):
+     - Klockan går JP0:13 (hitre CT60-kontakten) → R105 (0402, ovansidan,
+       VALUE 10 Ω, artikelnr i schemat är ett 4,7 k-nummer, kontrollera)
+       → J1:17 (`CT60_CLK_FILTERED`). Inget filter, bara en serieresistor.
+     - Ej monterad J7 (hålmonterad, stift 2) sitter på klocknätet före
+       R105: en bra mätpunkt.
+     - Udda stift på J1/J2 ligger i raden längre från den hitre kanten, så
+       J1:17 sitter troligen dolt. TA: JP0:12 → R71 27 Ω → J1:16 (jämn
+       rad), ingen transceiver.
+     - D3: J2:36 → R5 27 Ω → U12 (LCX245, undersidan) A5/B5 → R69 27 Ω →
+       JP1:19. Vid CT60-sidan finns AC-terminering, R239 82 Ω (ej
+       monterad) + C88 47 pF mot 1,65 V, på 69 platser.
+     - Mätpunkter (2026-11-22): Z-turn-kontakterna J1/J2 och CT60-socklarna
+       JP0/JP1 är ytmonterade (JP0/JP1 på undersidan) och går inte att
+       använda. Klockan är mätt i J7:2 (hål, ≈89 MHz). Genomgående vior
+       (Ø0,5 mm, hål 0,3 mm), koordinater i tum från Altiums origo:
+       TA (FPGA-sidan av R71) 2,946/1,252 med GND-via 2,989/1,250;
+       D0–D7 (FPGA-sidan av 245:an) på rad y≈2,681, x 3,195–3,510
+       (D3 = 3,330), GND-vior 3,311/2,664 och 3,356/2,664. Om D-viorna
+       ligger under Z-turn är okänt. Omonterade 0402-pads R258–R268
+       (ovansidan) ligger på CT60_1_D20–D31, alltså CT60-sidan.
+  2. Välj sedan åtgärd:
+     - fasförskjuten MMCM-utgång (fast `CLKOUT1_PHASE`, svep med
+       sv3bench) för `data_o_p` och tristate-registren, alla i IOB;
+     - eller tillbaka till `data_o_n`;
+     - och sätt riktiga min/max-constraints.
+  3. Dynamisk fasjustering (PSEN/PSINCDEC) kräver ett kontrollregister i
+     SuperVidel-registren.
+  4. Fassvepet är förberett (2026-11-22, ej byggt eller committat i SVN).
+     Oscilloskopmätningen hoppas över. Ändringar:
+     - Nytt block `ct60_phase_pll` (`.vhd` + `.tve`, PLLE2_BASE, VCO = 12×,
+       steg 3,75°). Det tar `ct60_clk` och ger `ct60_clk_dout`.
+     - `zturn_bus_interface` har fått generic `DATA_OUT_MODE`
+       (0 = `data_o_p` som förut, 1 = `data_o_s` på `clk_dout`,
+       2 = `data_o_n`) och port `clk_dout`.
+     - `zt_main.tve`/`.vhd`: instansen `ct60_dout_pll` (objekt 86) och nätet
+       `ct60_clk_dout`.
+     - `clocks.xdc`: `create_generated_clock -quiet -name ct60_clk_dout`.
+     - Läge 1 kräver en fas större än fördröjningen data_o_p → data_o_s,
+       annars kommer datan en hel cykel för sent.
+     - Bygge 2026-11-22, läge 1, 67,5°: `ct60_clk` går IBUF → BUFG
+       (`ct60_clk_IBUF_BUFG_inst`) → både MMCM (X1Y2) och PLL (X1Y0), så
+       ingen dedikerad route behövs. data_o_s hamnar i OLOGIC för alla 32
+       bitar. Vägen data_o_p → data_o_s: data 0,85 ns, men OLOGIC-setup
+       0,71 ns, osäkerhet 0,25 ns och skevhet 0,19 ns ger setup-slack
+       −0,14 ns vid 1,875 ns. Minsta fas i Vivado (10 ns) ≈ 2,02 ns ≈ 73°,
+       välj ≥ 78,75–82,5°. Hold +8,0 ns. `addr_data` max-slack +0,09 ns
+       vid 67,5° (minskar med större fas).
+     - Fyra varianter byggda 2026-11-22, `.bit` + `.xsa` i
+       `F:\VHDL\mys-xc7z020-trd\zt_main_rev305_dout_phNNNpN.*` (067p5,
+       082p5, 105p0, 127p5). Setup data_o_p → data_o_s (10 ns-analys):
+       −0,14 / +0,24 / −0,31 / −0,05 ns. Vid 105° och 127,5° placerar
+       Vivado data_o_p långt från IOB (route 1,8–2,2 ns), så marginalen
+       äts upp. Vid verkliga 89 MHz blir fasen 0,36 resp. 0,44 ns längre,
+       så de bör ändå hålla. Ett sent bitvärde syns i sv3bench som
+       "föregående ord". REVISION är 305 i alla.
+     - Till SV3: kopiera `.bit` till `images/linux/system.bit` på
+       Ubuntu, kör `./pl_package.sh`, lägg `BOOT.BIN` på
+       `/run/media/BOOT-mmcblk0p1/`, `shutdown -h now` och strömcykla.
+       Ingen full PetaLinux-build behövs (PS-konfigurationen är oförändrad).
+       På Ubuntu gör `/tmp/pack_bootbin.sh <tag>` detta (bit i `~/`).
+       Original: `images/linux/BOOT.BIN.rev305_ikbd_pins`.
+     - **Resultat 82,5° (2026-11-22):** sv3bench `-v -n` gav **0 fel i alla
+       åtta pass**, även MOVE16-läsning av slumpdata (2 MB per pass).
+       Logg: `sys/xfs/sv3fs/test/results/sv3b_ph082p5.txt`. sv3bench har nu
+       en sammanfattning i slutet. Loggar läggs i `/h/root/` (på `/c/`
+       gäller 8+3) och hämtas med
+       `curl --netrc 'ftp://192.168.10.10/%2Fh/root/<fil>'`.
+       Nästa: prova 105° och 127,5° (och ev. 67,5°) för att hitta
+       fönstrets kanter och välja mitten.
+     - **Resultat 67,5° (2026-11-23):** också 0 fel i alla pass
+       (`results/sv3b_ph067p5.txt`). Misstänkt bra: kontrollkörning med
+       `BOOT.BIN.rev305_ikbd_pins` och nya sv3bench behövs, för att se att
+       programmet fortfarande hittar felen och att bytet av BOOT.BIN
+       verkligen byter bitström (REVISION är 305 i alla).
+     - **Kontroll rev 305 (2026-11-23):** md5 för BOOT.BIN på SV3 stämde i
+       alla tre fallen. Med `BOOT.BIN.rev305_ikbd_pins` och samma sv3bench:
+       ≈183 000 fel (35 %) i vart och ett av de fyra MOVE16-passen med
+       slumpdata, bara 0→1, +C aldrig fel, omläsning med move.l felfri,
+       0/F-mönstren OK. Andel per bit: 3 ≈47 %, 5 ≈42 %, 1 ≈29 %, 2 ≈27 %,
+       0 ≈23 %, 6 ≈14 %, 4 och 8 ≈13 %, 19 ≈1,2 %, 17 ≈0,8 %, 9/7 ≈0,3 %.
+       Logg `results/sv3b_rev305ikbd.txt`. **Fasklockan löser alltså felet,
+       och redan 67,5° räcker.**
+     - **Resultat 105° (2026-11-23):** 0 fel i alla pass
+       (`results/sv3b_ph105p0.txt`), trots −0,31 ns i Vivado för
+       data_o_p → data_o_s. Felfritt fönster hittills 67,5–105°.
+     - **Resultat 127,5° (2026-11-23):** 0 fel i alla pass
+       (`results/sv3b_ph127p5.txt`), trots `addr_data` max-slack −1,57 ns
+       i Vivado. Felfritt fönster är minst 67,5–127,5°. Ingen av de byggda
+       faserna har nått någon kant av fönstret.
+     - Byggda 2026-11-23 för den övre kanten: 157,5° och 187,5°
+       (`ph157p5`, `ph187p5`). Setup data_o_p → data_o_s +0,29 / +0,54 ns.
+       `addr_data` max −2,41 / −3,24 ns.
+     - **Resultat 157,5° (2026-11-23):** 0 fel i alla pass
+       (`results/sv3b_ph157p5.txt`). Felfritt fönster minst 67,5–157,5°.
+     - **Resultat 187,5° (2026-11-23):** 0 fel i alla pass
+       (`results/sv3b_ph187p5.txt`), trots `addr_data` max −3,24 ns i
+       Vivado. FreeMiNT startar normalt. Felfritt fönster minst
+       67,5–187,5° (≥ 3,7 ns vid 89 MHz). Vivados `addr_data`-constraint
+       (0.000, 10 ns) säger alltså inget om den verkliga marginalen.
+     - **Orsak i VHDL (2026-11-24):** `CT60_cache_full_assoc` lägger varje
+       ord två cykler på `ct60_data_o` (S_PreackN + S_AckN), med ACK i den
+       **andra** cykeln. ACK och data går kombinatoriskt via
+       `zt_ct60_bridge` till `zturn_bus_interface`. Där registreras
+       `ta_p` och `data_o_p` på samma flank, `ta_n_o` går ut på fallande
+       flank, och 060 samplar på nästa stigande flank. Det är exakt den
+       flank där `data_o_p` (laddas varje cykel utan villkor) tar nästa
+       ord. Hold-marginalen är alltså noll cykler och vilar bara på
+       utfördröjningen. Med `data_o_n` (före r669) fanns en halv cykel.
+       Setup-marginalen är däremot nästan två cykler, så fassvepet hittar
+       ingen övre kant inom 0–360°. Felområdet ligger bara nära 0°.
+       Alternativ rättning utan fasklocka: ladda `data_o_p` bara när
+       `ta_p = '1'` (håll ordet en cykel efter TA), eller ACK i
+       Preack-cykeln. Ej gjort. Användaren behåller fasklockan.
+     - **Simulering (2026-11-24)** bekräftar förloppet. `tb_zt_main.vhd`
+       (sim_1) har `PS_DMA_test` aktiverat och IKBD-portarna tillagda (ej
+       committat i SVN). Körd med PHASE 187,5°. Vågform:
+       `F:\VHDL\mys-xc7z020-trd\tb_burst_read.wdb` + `tb_burst_read.wcfg`,
+       intressant område 115,59–115,68 µs. Spårning i
+       `sys/xfs/sv3fs/test/results/sim_burst_ph187p5_trace.txt`. Köra:
+       `launch_simulation -scripts_only`, sedan xvlog/xvhdl/xelab/xsim
+       från `.sim/sim_1/behav/xsim` (sökvägar till Tcl med `/`).
+       Testbänken antar samma klocka vid 060 och FPGA, så den kan aldrig
+       visa hold-felet.
+     - **Vald fas: 82,5° (2026-11-24).** Hold-kanten ligger nära 0°
+       (rev 305 gav ≈47 % fel på bit 3), så 82,5° ger ≈2,6 ns hold vid
+       89 MHz. Setup-kanten ligger långt över 187,5°. En liten fas ger
+       mest tid för ringningar och för andra läsvägar (register, 0xA0).
+       Den bortre kanten behöver inte letas upp.
+     - **Rev 306 (2026-11-24):** `PHASE` 82,5 och `REVISION` 306 i
+       `zt_main.tve`/`.vhd`. Bit `zt_main_rev306_dout_ph082p5.bit`/`.xsa`,
+       BOOT.BIN md5 `46f74e2227776350ded9f7c57d60617f`
+       (`BOOT.BIN.rev306_dout_ph082p5` på Ubuntu). Ny placering gav
+       data_o_p → data_o_s −0,099 ns (bit 24) i 10 ns-analysen, ca
+       +0,19 ns vid 89 MHz. sv3bench: **0 fel i alla pass**
+       (`results/sv3b_r306_ph082p5.txt`). Styrningen av 245:orna
+       (`bus_data_dir`, `bustr_en_data`, `ta_n`) och deras constraints är
+       oförändrade. Ej committat i SVN (VHDL, TVE, XDC, testbänk,
+       `ct60_phase_pll.*` oversionerade).
+- Användaren vill **inte** ändra constraints för `ta_n`, `bus_data_dir`
+  och `bustr_en_data`. TA går troligen inte via någon transceiver, och
+  databussen går via 74LCX245.
+- sv3fs kan läsa med move.l (~17 MB/s, felfritt) tills felet är rättat.
+- 0xA0-bryggan (VRAM) är samma block och har troligen samma fel vid
+  MOVE16-läsning.
+
+### SVN-historik för `data_o_n` → `data_o_p`
+
+- r642–r667 (okt 2021–feb 2022): data ut via `data_o_n` (fallande flank,
+  IOB). Klockan går direkt från pinnen.
+- **r668** (2022-02-13, `clocks.xdc`): klockan går nu via MMCM
+  (`ct60_clk_input` → `ct60_clk_dcm`). `-clock_fall`-varianterna för
+  `addr_data` är bortkommenterade, och bara `0.000` är kvar.
+- **r669** (2022-02-20, "Added ct60_clk DCM... Other fixes too"): byte
+  till `data_o_p`. `wait_read_ack_p` blir en vektor med 32 bitar.
+  Loggmeddelandet anger ingen orsak. Troligen var orsaken setup-fel i
+  timingrapporten efter MMCM-bytet, inte uppmätta datafel.
+- r689 (jul 2023): TA flyttas till fallande flank. r690 och r691:
+  `bus_data_dir` och `bustr_en_data` flyttas till fallande flank, med
+  constraints `-clock_fall -1.5`.
+- r701 (aug 2023): 0x9F-bryggan (PS DMA) läggs till, alltså efter bytet.
+  MOVE16-läsning därifrån har troligen aldrig testats förut.
+- SVN nås med `SVN_SSH` satt till TortoisePlink `-batch` (se minnet).

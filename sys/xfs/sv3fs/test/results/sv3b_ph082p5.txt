@@ -1,0 +1,33 @@
+sv3bench - SuperVidel 3 DDR area speed test
+
+DDR area : 0x9f100000..0x9f2fffff (2048 KB)
+FastRAM  : 0x02b46000, 0x02b58000
+Block    : 64 KB, 2 s per test, CPU 68060
+
+
+Verifying 0x9f100000..0x9f2fffff:
+  wr MOVE16     rd move.l      OK
+  wr move.l     rd MOVE16      OK
+  wr move.l x16 rd move.l x16  OK
+  wr MOVE16     rd MOVE16      OK
+  wr movem.l    rd MOVE16      OK
+  wr move.l x16 rd MOVE16      OK
+  wr 0/F/0/F    rd MOVE16      OK
+  wr F/0/F/0    rd MOVE16      OK
+
+Summary (words = bad longwords, the other columns count bad bits)
+  pass                           words   =next   =prev    0->1    1->0
+  wr MOVE16     rd move.l            0       0       0       0       0
+  wr move.l     rd MOVE16            0       0       0       0       0
+  wr move.l x16 rd move.l x16        0       0       0       0       0
+  wr MOVE16     rd MOVE16            0       0       0       0       0
+  wr movem.l    rd MOVE16            0       0       0       0       0
+  wr move.l x16 rd MOVE16            0       0       0       0       0
+  wr 0/F/0/F    rd MOVE16            0       0       0       0       0
+  wr F/0/F/0    rd MOVE16            0       0       0       0       0
+  Bad bits in % of the chances, all MOVE16 reads of random data:
+    0->1 % (0 here, 1 in next word):
+     31-24:   0.0   0.0   0.0   0.0   0.0   0.0   0.0   0.0
+     23-16:   0.0   0.0   0.0   0.0   0.0   0.0   0.0   0.0
+     15- 8:   0.0   0.0   0.0   0.0   0.0   0.0   0.0   0.0
+      7- 0:   0.0   0.0   0.0   0.0   0.0   0.0   0.0   0.0

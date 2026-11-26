@@ -734,7 +734,8 @@ __free_data (COOKIE *c)
 		register long size = c->data.data.size;
 		register long i = 0;
 
-		while (table [i] && i < size)
+		/* check the index first, table [size] is beyond the array */
+		while (i < size && table [i])
 		{
 			kfree (table [i], BLOCK_SIZE);
 			i++;
@@ -2018,9 +2019,13 @@ __FTRUNCATE (COOKIE * c, long newsize)
 		register long size = c->data.data.size;
 		register long i = newsize;
 
-		while (table [i] && i < size)
+		/* check the index first, table [size] is beyond the array;
+		 * clear freed entries so they are not freed again later
+		 */
+		while (i < size && table [i])
 		{
 			kfree (table [i], BLOCK_SIZE);
+			table [i] = NULL;
 			i++;
 		}
 	}

@@ -79,6 +79,17 @@
 // The 200 Hz system timer (TOS variable _hz_200)
 #define SV3_HZ_200          (*(volatile long *)0x4baL)
 
+// Time to wait after copying a TX packet to the 0x9F area, before its
+// slot/length word is written to the mailbox. The mailbox word and the
+// packet data take different paths, and the write FIFO in the CT60 bridge
+// (128 entries, about 15-50 ns each to drain) must be empty before the
+// Linux side reads the slot. The FIFO can also hold data from other
+// drivers, so the wait does not depend on the packet length.
+#define SV3ETH_TX_SETTLE_US	15UL
+
+// Used if the delay calibration fails. Large enough for any CPU speed.
+#define SV3ETH_TX_SETTLE_LOOPS_FALLBACK	20000UL
+
 /*
  * From main.c
  */
@@ -192,6 +203,9 @@ static uint32_t resync_ok          = 0;   // 1 if the Linux side answered
 static uint32_t resync_discard_rx  = 0;   // stale RX packets thrown away without ACK
 static uint32_t resync_discard_ack = 0;   // stale TX ACKs thrown away
 static volatile uint32_t late_resync_count = 0;   // answers that came after driver_init()
+
+static uint32_t delay_loops_per_us = 0;	// from sv3eth_calibrate_delay(), 0 = failed
+static uint32_t tx_settle_loops    = SV3ETH_TX_SETTLE_LOOPS_FALLBACK;
 
 
 /// Init internal flags array for the DMA buffers in SVRAM
@@ -633,10 +647,84 @@ sv3eth_output (struct netif *nif, BUF *buf, const char *hwaddr, short hwlen, sho
 //is alredy writing a packet to the DMA buffers. Therefore TX interrupt must be shut off before 
 //calling send_packet(). This assumes that a TX interrupt is not missed while the TXIE is disabled (check
 //this in the MAC controller docs).
+/*
+ * Busy wait for n loops. The first nop also waits until the CPU has no
+ * pending bus cycles, so all earlier writes have left the 68060.
+ */
+static inline void
+sv3eth_delay_loops (uint32_t n)
+{
+	if ( n == 0 )
+		return;
+
+	__asm__ volatile (
+		"1:	nop\n\t"
+		"	subq.l	#1,%0\n\t"
+		"	bne.s	1b"
+		: "+d" (n)
+		:
+		: "cc", "memory");
+}
+
+/*
+ * Count how many delay loops run in 20 ms (4 ticks of the 200 Hz timer).
+ * Interrupts during the measurement can only make the count lower, which
+ * would give too short delays, so the best of three runs is used. The last
+ * chunk of each run overshoots the time a little, which errs on the safe
+ * side (longer delays).
+ */
+static void
+sv3eth_calibrate_delay (void)
+{
+	const uint32_t chunk   = 256;
+	const uint32_t max_cnt = 1000000UL;	//backup if the timer is not running
+	uint32_t best = 0;
+	int      run;
+
+	for ( run = 0; run < 3; run++ )
+	{
+		uint32_t cnt = 0;
+		long     start;
+
+		//Start at a tick edge
+		start = SV3_HZ_200;
+		while ( SV3_HZ_200 == start && cnt < max_cnt )
+		{
+			sv3eth_delay_loops(chunk);
+			cnt++;
+		}
+		if ( cnt >= max_cnt )
+			break;
+
+		cnt   = 0;
+		start = SV3_HZ_200;
+		while ( (SV3_HZ_200 - start) < 4 && cnt < max_cnt )
+		{
+			sv3eth_delay_loops(chunk);
+			cnt++;
+		}
+		if ( cnt >= max_cnt )
+			break;
+
+		if ( cnt > best )
+			best = cnt;
+	}
+
+	if ( run < 3 || best == 0 )
+	{
+		delay_loops_per_us = 0;
+		tx_settle_loops    = SV3ETH_TX_SETTLE_LOOPS_FALLBACK;
+		return;
+	}
+
+	//best * chunk loops in 20000 us, rounded up
+	delay_loops_per_us = (best * chunk + 19999UL) / 20000UL;
+	tx_settle_loops    = delay_loops_per_us * SV3ETH_TX_SETTLE_US;
+}
+
 static long send_packet	(struct netif *nif, BUF *nbuf, long buf_alloc_type, uint32 slot, uint32 last_packet)
 {
 	uint32			 i;
-	volatile	uint32 j;
 	volatile	uint32 *src_data_pnt;
 	//volatile	uint32 *orig_src_data_pnt;
 	volatile	uint32 *eth_dst_pnt;
@@ -720,11 +808,8 @@ static long send_packet	(struct netif *nif, BUF *nbuf, long buf_alloc_type, uint
 	c_conws (message);
 	*/
 	
-	//Dummy loop to wait for the Supervidel CT60-write-FIFO to empty
-	for (j = 0; j < 1000; j++)
-	{
-		asm("nop;");
-	}
+	//Wait for the SuperVidel CT60 write FIFO to empty (see SV3ETH_TX_SETTLE_US)
+	sv3eth_delay_loops(tx_settle_loops);
 
 	//Write slot and length of data to length-mailbox
 	//This tells the linux side that it has a packet to send on to its network
@@ -897,6 +982,9 @@ sv3eth_config (struct netif *nif, struct ifopt *ifo)
 		          "late resync %lu\r\n",
 		          resync_ok ? "OK" : "TIMEOUT", resync_discard_rx, resync_discard_ack,
 		          late_resync_count);
+		c_conws (message);
+		ksprintf (message, "sv3eth stats: delay %lu loops/us, TX settle %lu loops (%lu us)\r\n",
+		          delay_loops_per_us, tx_settle_loops, SV3ETH_TX_SETTLE_US);
 		c_conws (message);
 		return 0;
 	}
@@ -1307,7 +1395,14 @@ long driver_init (void)
 	}
 
 
-	// Install interrupt handler	
+	//Calibrate the TX settle delay against the 200 Hz timer
+	sv3eth_calibrate_delay();
+	ksprintf (message, "sv3eth: delay %lu loops/us, TX settle %lu loops%s\r\n",
+	          delay_loops_per_us, tx_settle_loops,
+	          delay_loops_per_us ? "" : " (calibration failed)");
+	c_conws (message);
+
+	// Install interrupt handler
 	sv3eth_install_int();
 
 	c_conws("sv3eth: Init succeeded\n\r");

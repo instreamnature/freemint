@@ -336,8 +336,8 @@ att grafikdrivrutinens VRAM-allokering kan överlappa `0x9F000000`
 1. (Klart) Kraschen löst med `spl7()` i stället för IE-växling, och
    handslaget löser de förlorade slottarna.
 2. Committa `sv3eth.c` (handslaget) och `sv3mboxdriver.c` i respektive repo.
-3. Hastighet: väntslingan på 1000 `nop` i `send_packet`, MOVE16-kopiering,
-   och läckan i `send_packet` vid `tx_fifo_full_post`.
+3. Hastighet: MOVE16-kopiering, och läckan i `send_packet` vid
+   `tx_fifo_full_post`. Väntslingan är klar, se "Hastighet (2026-11)".
 4. (Historik) `in_errors` vid uppstart, nu borta efter handslaget: ibland `rx_if_input_fail`, ibland
    `rx_buf_alloc_fail` (62–272 st). **Inte** p.g.a. kvarstående IE: enligt
    VHDL-koden nollställer CT60-reset de fyra IE-bitarna (en per mailbox;
@@ -358,6 +358,41 @@ kontrollerad med `objdump`. `-fstack-usage` behövs inte.)
 Senare, när kraschen är löst: TX-kö via `if_enqueue()` när alla TX-slottar är
 upptagna. Kräver ny dequeue-logik vid TX-ACK i `Check_Rx_Buffers()`. Den gamla
 dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
+
+## Hastighet (2026-11)
+
+- Mätning: 16 MB slumpfil via FTP med `curl` mot `/ram/` på Falcon, md5 på
+  nedladdningen. Ett nytt filnamn per uppladdning, ~5 s mellan sessionerna.
+- **TX-väntan (commit `d2367855`):** den gamla slingan (1000 varv med
+  `volatile` räknare på stacken + `nop`) tog ~230 µs per paket. Ersatt med en
+  asm-slinga (`nop`/`subq`/`bne`) kalibrerad mot `_hz_200` i `driver_init()`
+  (bästa av tre mätningar på 20 ms) och `SV3ETH_TX_SETTLE_US` = 15 µs för alla
+  paket, eftersom skriv-FIFO:n (128 ord) kan hålla data från andra drivrutiner.
+  CT60: 9 loops/µs, 135 varv. Visas på sjätte `stats`-raden.
+  Sändning 2,49 → **4,02 MB/s** (+62 %). Mottagning oförändrad, 0,8–1,2 MB/s.
+- Bryggans FSM (`zt_ct60_bridge_fsm.vhd`): single-beat-skrivning minst tre
+  cykler à 200 MHz per ord, MOVE16-skrivning ett ord varannan cykel. Båda
+  tömmer FIFO:n fortare än 060 fyller den.
+- **Statusbit "skrivvägen tom" är fel lösning:** den är global, så trafik från
+  sv3fs skulle fördröja sv3eth. Rätt lösning är ordning per mailboxord: ordet
+  släpps till ARM först när de skrivningar som låg före det i FIFO:n har fått
+  B-svar (kräver räkning av B-svar, i dag `bready='1'` utan uppföljning).
+- **Mottagning:** `rx_buf_alloc_fail` ökade 32 → 73 under tre uppladdningar
+  (~33 000 paket). `buf_alloc(..., BUF_ATOMIC)` i ISR:en misslyckas när
+  MintNets pool (block på 32 KB, `sys/sockets/buf.c`) är tom. Nytt block läggs
+  till först via root-timeout (`addmem`), och `gc` lämnar tillbaka oanvända
+  block, så varje skur slår i botten. Varje kastat paket kostar en
+  TCP-omsändning (Windows RTO ≥ ~300 ms). Åtgärd: mottryck, låt slotten ligga
+  okvitterad och försök igen från en root-timeout.
+- MiNTNet använder fördröjd TCP-kvittering (`tcpin.c`, `TCP_ACKDELAY`), så
+  Falcon skickar få paket under mottagning. Kvitteringen av RX-slottar
+  (`(slot<<16)|0xFFFF`) går direkt till `len_fifo` utan väntan.
+- Kärnfel i ramfs hittat under mätningarna: `while (table [i] && i < size)`
+  läste förbi tabellen när den var exakt full (filer på 2^n × 128 KB, t.ex.
+  16 MB), så att `in.ftpd` dödades med "MEMORY VIOLATION, Type: free" när en
+  sådan fil skrevs över eller togs bort i `/ram/`. Rättat i commit
+  `fe3e3bca` (ej skickat upstream, där felet finns kvar). Ny kärna
+  `mint060.prg` på Falcon, förra som `mint060.lst`.
 
 ## Loggning
 

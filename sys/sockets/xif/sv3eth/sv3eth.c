@@ -119,6 +119,7 @@ static long send_packet			(struct netif *nif, BUF *nbuf, long buf_alloc_type, ui
 
 // Service function to check for incoming and outgoing packets
 static void sv3eth_service (struct netif * nif, uint32 int_src);
+static void sv3eth_rx_drop_pending (void);
 
 // For our interrupt
 static void sv3eth_install_int (void);
@@ -190,6 +191,19 @@ static volatile uint32_t tx_no_free_slot_count	= 0;   // send_packet(): all TX s
 static volatile uint32_t tx_fifo_full_post_count	= 0;   // send_packet(): Len FIFO full after packet copy
 static volatile uint32_t rx_buf_alloc_fail_count	= 0;   // buf_alloc() failed for an RX packet
 static volatile uint32_t rx_if_input_fail_count	= 0;   // if_input() failed, RX queue full
+
+// RX slots on hold because the MintNet buffer pool was empty. They are not
+// ACKed, so the Linux side waits, and they are tried again from a root
+// timeout in the order they came. At most PS_DMA_BUFFER_PKTS can be on
+// hold, since Linux does not reuse a slot before it is ACKed.
+static int32_t  rx_pending[PS_DMA_BUFFER_PKTS];
+static uint32_t rx_pending_head  = 0;
+static uint32_t rx_pending_count = 0;
+static TIMEOUT *rx_retry_tmout   = NULL;
+static volatile uint32_t rx_deferred_count = 0;   // RX slots put on hold
+static volatile uint32_t rx_retry_count    = 0;   // sv3eth_rx_retry() runs
+static volatile uint32_t rx_retry_nomem_count = 0; // sv3eth_rx_retry() could not grow the pool
+static volatile uint32_t rx_pending_max    = 0;   // most slots on hold at once
 
 // Number of entries thrown away by sv3eth_flush_mailbox(), last call from
 // driver_init() and from sv3eth_open() respectively.
@@ -412,6 +426,8 @@ sv3eth_close (struct netif *nif)
 	{
 		ushort sr = spl7();
 		mbox0.stat_ctrl &= ~MBOX_STAT_RX_LFIFO_IE;
+		//Give back RX slots on hold, and stop the retry timeout
+		sv3eth_rx_drop_pending();
 		spl(sr);
 	}
 
@@ -986,6 +1002,11 @@ sv3eth_config (struct netif *nif, struct ifopt *ifo)
 		ksprintf (message, "sv3eth stats: delay %lu loops/us, TX settle %lu loops (%lu us)\r\n",
 		          delay_loops_per_us, tx_settle_loops, SV3ETH_TX_SETTLE_US);
 		c_conws (message);
+		ksprintf (message, "sv3eth stats: rx_deferred %lu, rx_retry %lu (nomem %lu), "
+		          "rx_pending %lu (max %lu)\r\n",
+		          rx_deferred_count, rx_retry_count, rx_retry_nomem_count,
+		          rx_pending_count, rx_pending_max);
+		c_conws (message);
 		return 0;
 	}
 
@@ -1538,180 +1559,258 @@ int32 Check_Rx_Buffers()
 
 
 
-/* Service function called by the interrupt handler
- * In here we do receive only and no transmission of queued packets
- * because no TX packets are queued in software.
+/* Send ACK to the (PetaLinux side) sender that we have handled an RX slot,
+ * so the slot can be used again.
  */
-static void sv3eth_service (struct netif * nif, uint32 int_src)
+static void
+sv3eth_rx_ack (int32_t slot_len)
 {
-//	uchar	intstat;
-//	uchar		oldpnr;
-//	uchar	failpnr;
-//	ushort	fifo_reg;
-//	ushort	status, bytecount, longcnt;
-	short	type;
-//	char	packetnr;
-//	char	message[80];
-//	long	tmp, *dpnt;
-	BUF		*b;
-//	volatile uint32	j;
-
-//	long		timeval;
-
-	
-	// Check for received packet infos in the mailbox length fifo
-	if ( (mbox0.stat_ctrl & MBOX_STAT_RX_LFIFO_EMPTY) == 0 )
+	if ( (mbox0.stat_ctrl & MBOX_STAT_TX_LFIFO_FULL) == 0 )
 	{
-		//c_conws( "RX frame!\r\n" );
-
-		int32_t slot_len = Check_Rx_Buffers();
-		while (slot_len != -1)
-		{
-			volatile uint8_t	*src;
-			//volatile uint32_t	*origsrc;
-			//uint32_t	*dest;
-			uint32_t	length;
-			uint32_t	alloc_size;
-			//uint32_t	len_longs;
-			uint32_t	slot;
-
-			//ksprintf (message, "R%02li 0x%08lx\n\r", slot, eth_rx_bd[slot].len_ctrl);
-			//c_conws(message);
-
-			slot      = slot_len >> 16;		//slot nr in upper word
-			length    = slot_len & 0xFFFF;	//length in lower word
-			//len_longs = (length + 3UL) >> 2;	//round up to whole longwords
-
-			src = (volatile uint8_t*)ps_dma_bufs->rxbuffers[slot].buf;
-			//origsrc = src;
-
-			// Filter all packets that are not IPv4 or ARP.
-			// The type field is located at offset 12 in the ethernet header
-			// Also filter all packets with us as src
-			{
-				uint8_t *eth_head = (uint8_t*)src;
-				uint16_t raw_type = ((uint16_t)eth_head[12] << 8) | eth_head[13];
-				uint16_t src_mac[3];
-
-				// Filter out IPV6, UNKNOWN packets immediately
-				// If it's not IPv4 (0x0800) or ARP (0x0806), drop it before BPF_input or eth_remove_hdr
-				if (raw_type != 0x0800 && raw_type != 0x0806)
-				{
-					goto ACK_PACKET;
-				}
-
-				//Filter looped packets with our own MAC as src
-				src_mac[0] = ((uint16_t*)src)[3];
-				src_mac[1] = ((uint16_t*)src)[4];
-				src_mac[2] = ((uint16_t*)src)[5];
-
-				if ( (src_mac[0] == (uint16_t)(mac_addr[0] >> 16)) &&
-					 (src_mac[1] == (uint16_t)(mac_addr[0] & 0xFFFF)) &&
-					 (src_mac[2] == (uint16_t)(mac_addr[1] >> 16)) )
-				{
-					//ksprintf( message, "Sv3eth: removed looped packet, src mac %04x %04x %04x\r\n", src_mac[0], src_mac[1], src_mac[2] );
-					//c_conws(message);
-					goto ACK_PACKET;
-				}
-			}			
-
-			//Allocate packet buffer from mintnet buffers
-			//buf = buf_alloc (space, reserve, mode);
- 			//where `space' is the size of the userspace of the BUF you need, `reserve'
- 			//is used to set BUF.dstart = BUF.dend = BUF.data + `reserve' and
-			//mode is one of
- 			//		BUF_NORMAL for calls from kernel space,
- 			//		BUF_ATOMIC for calls from interrupt handlers.			
-
-			//Allocate size with 128 bytes margin, and round length up to whole 4 bytes before
-			alloc_size = ((length + 3UL) & ~3UL) + 128UL;
-			b = buf_alloc ( alloc_size, 64UL, BUF_ATOMIC );
-
-			if ( ((uint32_t)b) == 0UL )
-			{
-				// Allocation failed
-				rx_buf_alloc_fail_count++;
-				nif->in_errors++;
-				//ksprintf (message, "buf_alloc RX failed, %lu \n\r", 1518UL + 128UL);
-				//c_conws(message);
-			}
-			else
-			{
-				// 1. Set dstart to point where the Ethernet header should begin
-				b->dstart -= 14;
-				
-				// 2. Set dend to exactly dstart + length so the size is 100% correct
-				b->dend = b->dstart + length;
-
-				// 3. STRAIGHT LONGWORD COPY
-				// Copy 32 bits at a time to eliminate alignment bugs while keeping decent speed.
-				{
-					uint32_t *src_lwords  = (uint32_t*)ps_dma_bufs->rxbuffers[slot].buf;
-					uint32_t *dest_lwords = (uint32_t*)b->dstart;
-					uint32_t lword_count  = (length + 3UL) >> 2; // Round up to nearest whole longword
-					uint32_t i;
-
-					for (i = 0; i < lword_count; i++)
-					{
-						*dest_lwords++ = *src_lwords++;
-					}
-				}
-
-				// 4. Pass packet to BPF if active
-				if (nif->bpf)
-					bpf_input (nif, b);
-	
-				//Print start of frame for debugging
-				//{
-				//	uint8_t *d = (uint8_t*)b->dstart;
-				//	ksprintf(message, "SV3ETH MAC %08lx%04x RX DATA: DST %02x %02x %02x %02x %02x %02x | SRC %02x %02x %02x %02x %02x %02x | TYPE: %02x %02x\r\n",
-				//			mac_addr[0],							//First 8 digits of our own MAC
-				//			(uint16_t)(mac_addr[1] >> 16),			//Last 4 digits of our own MAC
-				//			d[0], d[1], d[2], d[3], d[4], d[5],    // Destination MAC
-				//			d[6], d[7], d[8], d[9], d[10], d[11],  // Source MAC
-				//			d[12], d[13]); 
-				//	c_conws(message);
-				//}
-
-				// 5. Process hardware header
-				type = eth_remove_hdr(b);
-				
-				// 6. Enqueue and pass packet to MiNT-Net
-				if ( !if_input(nif, b, 0UL, type) )
-				{
-					nif->in_packets++;
-				}
-				else
-				{
-					rx_if_input_fail_count++;
-					nif->in_errors++;
-					//c_conws("Input packet failed when receiving!\n\r");
-				}
-			}
-				
-			ACK_PACKET :
-
-			//Send ACK to the (petalinux side) sender that we have handled this packet
-			if ( (mbox0.stat_ctrl & MBOX_STAT_TX_LFIFO_FULL) == 0 )
-			{
-				//Len FIFO not full, send ACK msg
-				mbox0.len_fifo = slot_len | 0xFFFFUL;
-			}
-			else
-			{
-				//Len FIFO is full
-				rx_ack_fifo_full_count++;
-				//ksprintf( message, "sv3eth_service: Len FIFO full. Cannot ACK RX pkt\r\n" );
-				//c_conws( message );
-			}
-			
-			slot_len = Check_Rx_Buffers();		
-		}
+		//Len FIFO not full, send ACK msg
+		mbox0.len_fifo = (uint32_t)slot_len | 0xFFFFUL;
 	}
 	else
 	{
-		//c_conws("Sv3eth_service: Len mailbox empty, nothing to do!\n\r");	
+		//Len FIFO is full
+		rx_ack_fifo_full_count++;
 	}
+}
+
+/* Handle one RX packet. Returns 0 when the packet was handled and its slot
+ * ACKed, or 1 when no MintNet buffer was free. Then nothing is done and the
+ * slot is not ACKed, so the packet can be tried again later.
+ */
+static int
+sv3eth_rx_packet (struct netif *nif, int32_t slot_len)
+{
+	volatile uint8_t	*src;
+	uint32_t	length;
+	uint32_t	alloc_size;
+	uint32_t	slot;
+	short		type;
+	BUF			*b;
+
+	slot      = slot_len >> 16;		//slot nr in upper word
+	length    = slot_len & 0xFFFF;	//length in lower word
+
+	src = (volatile uint8_t*)ps_dma_bufs->rxbuffers[slot].buf;
+
+	// Filter all packets that are not IPv4 or ARP.
+	// The type field is located at offset 12 in the ethernet header
+	// Also filter all packets with us as src
+	{
+		uint8_t *eth_head = (uint8_t*)src;
+		uint16_t raw_type = ((uint16_t)eth_head[12] << 8) | eth_head[13];
+		uint16_t src_mac[3];
+
+		// Filter out IPV6, UNKNOWN packets immediately
+		// If it's not IPv4 (0x0800) or ARP (0x0806), drop it before BPF_input or eth_remove_hdr
+		if (raw_type != 0x0800 && raw_type != 0x0806)
+		{
+			sv3eth_rx_ack(slot_len);
+			return 0;
+		}
+
+		//Filter looped packets with our own MAC as src
+		src_mac[0] = ((uint16_t*)src)[3];
+		src_mac[1] = ((uint16_t*)src)[4];
+		src_mac[2] = ((uint16_t*)src)[5];
+
+		if ( (src_mac[0] == (uint16_t)(mac_addr[0] >> 16)) &&
+			 (src_mac[1] == (uint16_t)(mac_addr[0] & 0xFFFF)) &&
+			 (src_mac[2] == (uint16_t)(mac_addr[1] >> 16)) )
+		{
+			sv3eth_rx_ack(slot_len);
+			return 0;
+		}
+	}
+
+	//Allocate packet buffer from mintnet buffers
+	//buf = buf_alloc (space, reserve, mode);
+	//where `space' is the size of the userspace of the BUF you need, `reserve'
+	//is used to set BUF.dstart = BUF.dend = BUF.data + `reserve' and
+	//mode is one of
+	//		BUF_NORMAL for calls from kernel space,
+	//		BUF_ATOMIC for calls from interrupt handlers.
+
+	//Allocate size with 128 bytes margin, and round length up to whole 4 bytes before
+	alloc_size = ((length + 3UL) & ~3UL) + 128UL;
+	b = buf_alloc ( alloc_size, 64UL, BUF_ATOMIC );
+
+	if ( ((uint32_t)b) == 0UL )
+	{
+		// Allocation failed. The buffer pool is empty, and buf_alloc() has
+		// asked for more memory from a root timeout. Keep the slot.
+		rx_buf_alloc_fail_count++;
+		return 1;
+	}
+
+	// 1. Set dstart to point where the Ethernet header should begin
+	b->dstart -= 14;
+
+	// 2. Set dend to exactly dstart + length so the size is 100% correct
+	b->dend = b->dstart + length;
+
+	// 3. STRAIGHT LONGWORD COPY
+	// Copy 32 bits at a time to eliminate alignment bugs while keeping decent speed.
+	{
+		uint32_t *src_lwords  = (uint32_t*)ps_dma_bufs->rxbuffers[slot].buf;
+		uint32_t *dest_lwords = (uint32_t*)b->dstart;
+		uint32_t lword_count  = (length + 3UL) >> 2; // Round up to nearest whole longword
+		uint32_t i;
+
+		for (i = 0; i < lword_count; i++)
+		{
+			*dest_lwords++ = *src_lwords++;
+		}
+	}
+
+	//The data is copied, so the slot can be given back now
+	sv3eth_rx_ack(slot_len);
+
+	// 4. Pass packet to BPF if active
+	if (nif->bpf)
+		bpf_input (nif, b);
+
+	// 5. Process hardware header
+	type = eth_remove_hdr(b);
+
+	// 6. Enqueue and pass packet to MiNT-Net
+	if ( !if_input(nif, b, 0UL, type) )
+	{
+		nif->in_packets++;
+	}
+	else
+	{
+		rx_if_input_fail_count++;
+		nif->in_errors++;
+	}
+
+	return 0;
+}
+
+/* Put an RX slot on hold, after the ones already waiting. */
+static void
+sv3eth_rx_hold (struct netif *nif, int32_t slot_len)
+{
+	if ( rx_pending_count >= PS_DMA_BUFFER_PKTS )
+	{
+		//Cannot happen, since Linux does not reuse a slot before it is
+		//ACKed. Give the slot back rather than lose it.
+		nif->in_errors++;
+		sv3eth_rx_ack(slot_len);
+		return;
+	}
+
+	rx_pending[(rx_pending_head + rx_pending_count) & (PS_DMA_BUFFER_PKTS - 1)] = slot_len;
+	rx_pending_count++;
+	rx_deferred_count++;
+	if ( rx_pending_count > rx_pending_max )
+		rx_pending_max = rx_pending_count;
+}
+
+/* Root timeout that tries the RX slots on hold again. The service routine
+ * normally runs in the level 6 ISR, so block that while it runs here.
+ *
+ * A timeout with delta 0 is put first in the kernel's list, ahead of the
+ * addmem() timeout that buf_alloc() scheduled, so the pool would still be
+ * empty here. Grow the pool first: buf_alloc() with BUF_NORMAL adds a new
+ * block itself when the pool is empty, which is allowed in a root timeout.
+ */
+static void _cdecl
+sv3eth_rx_retry (PROC *proc, long arg)
+{
+	ushort sr;
+	BUF *b;
+
+	(void)proc;
+	(void)arg;
+
+	b = buf_alloc(SV3ETH_MAX_RX_LEN + 132UL, 64UL, BUF_NORMAL);
+	if ( b )
+		buf_deref(b, BUF_NORMAL);
+	else
+		rx_retry_nomem_count++;
+
+	sr = spl7();
+	rx_retry_tmout = NULL;
+	rx_retry_count++;
+	sv3eth_service(&if_sv3eth, 0);
+	spl(sr);
+}
+
+/* Give back all RX slots on hold, e.g. when the interface goes down.
+ * Call with interrupts masked.
+ */
+static void
+sv3eth_rx_drop_pending (void)
+{
+	if ( rx_retry_tmout )
+	{
+		cancelroottimeout(rx_retry_tmout);
+		rx_retry_tmout = NULL;
+	}
+
+	while ( rx_pending_count > 0 )
+	{
+		sv3eth_rx_ack(rx_pending[rx_pending_head]);
+		rx_pending_head = (rx_pending_head + 1) & (PS_DMA_BUFFER_PKTS - 1);
+		rx_pending_count--;
+	}
+}
+
+
+/* Service function called by the interrupt handler, and by sv3eth_rx_retry()
+ * when RX slots are on hold.
+ * In here we do receive only and no transmission of queued packets
+ * because no TX packets are queued in software.
+ *
+ * When there is no free MintNet buffer for an RX packet, the slot is not
+ * ACKed but put on hold, together with all RX slots after it, and tried
+ * again from a root timeout. The Linux side then waits instead of the packet
+ * being lost, which would cost a TCP retransmission.
+ */
+static void sv3eth_service (struct netif * nif, uint32 int_src)
+{
+	int stalled = 0;
+
+	(void)int_src;
+
+	//First the slots on hold, in the order they came
+	while ( rx_pending_count > 0 )
+	{
+		if ( sv3eth_rx_packet(nif, rx_pending[rx_pending_head]) )
+		{
+			//Buf_alloc failed to allocate buffer, so packet not handled
+			stalled = 1;
+			break;
+		}
+		rx_pending_head = (rx_pending_head + 1) & (PS_DMA_BUFFER_PKTS - 1);
+		rx_pending_count--;
+	}
+
+	//Then new slots from the mailbox. Keep reading it while stalled, so that
+	//TX ACKs (handled in Check_Rx_Buffers) are still seen.
+	for (;;)
+	{
+		int32_t slot_len = Check_Rx_Buffers();
+
+		if ( slot_len == -1 )
+			break;
+
+		if ( !stalled )
+		{
+			if ( sv3eth_rx_packet(nif, slot_len) == 0 )
+				continue;
+			stalled = 1;
+		}
+
+		sv3eth_rx_hold(nif, slot_len);
+	}
+
+	if ( stalled && rx_retry_tmout == NULL )
+		rx_retry_tmout = addroottimeout(0, sv3eth_rx_retry, 1);
 	
 	/*
 	// Check for transmitted packets

@@ -369,7 +369,8 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
   (bästa av tre mätningar på 20 ms) och `SV3ETH_TX_SETTLE_US` = 15 µs för alla
   paket, eftersom skriv-FIFO:n (128 ord) kan hålla data från andra drivrutiner.
   CT60: 9 loops/µs, 135 varv. Visas på sjätte `stats`-raden.
-  Sändning 2,49 → **4,02 MB/s** (+62 %). Mottagning oförändrad, 0,8–1,2 MB/s.
+  Sändning 2,49 → **4,02 MB/s** (+62 %). Mottagning till `/ram/` oförändrad,
+  0,8–1,2 MB/s (begränsad av ramfs, se nedan).
 - Bryggans FSM (`zt_ct60_bridge_fsm.vhd`): single-beat-skrivning minst tre
   cykler à 200 MHz per ord, MOVE16-skrivning ett ord varannan cykel. Båda
   tömmer FIFO:n fortare än 060 fyller den.
@@ -382,8 +383,31 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
   MintNets pool (block på 32 KB, `sys/sockets/buf.c`) är tom. Nytt block läggs
   till först via root-timeout (`addmem`), och `gc` lämnar tillbaka oanvända
   block, så varje skur slår i botten. Varje kastat paket kostar en
-  TCP-omsändning (Windows RTO ≥ ~300 ms). Åtgärd: mottryck, låt slotten ligga
-  okvitterad och försök igen från en root-timeout.
+  TCP-omsändning (Windows RTO ≥ ~300 ms).
+- **Mottryck (2026-11-29):** när `buf_alloc()` misslyckas kvitteras slotten
+  inte, utan läggs i `rx_pending[64]` tillsammans med alla senare RX-slottar.
+  Root-timeouten `sv3eth_rx_retry()` försöker igen. Mailboxen läses ändå, så
+  TX-ACK syns. `sv3eth_close()` kvitterar slottar i kön. Slotten kvitteras
+  nu direkt efter kopieringen, före `if_input()`. `rx_buf_alloc_fail` räknar
+  nu misslyckade försök, inte förlorade paket. Sjunde `stats`-raden:
+  `rx_deferred`, `rx_retry (nomem)`, `rx_pending (max)`.
+  - En timeout med delta 0 läggs **först** i kärnans lista (`inserttimeout()`
+    i `sys/timeout.c`), före `addmem()`. Därför fyller `sv3eth_rx_retry()`
+    själv på poolen med `buf_alloc(..., BUF_NORMAL)` + `buf_deref()` (lägger
+    till ett block via `kmalloc`, tillåtet i root-timeout).
+  - Resultat: 104 slottar i kön och 6 omkörningar under 4 × 16 MB (~45k
+    paket), inga paket kastade (förut 41 per 3 × 16 MB). Hastigheten är
+    oförändrad.
+  - Vid uppstart kastas några tiotal gamla paket (`rx_if_input_fail` ≈ 44):
+    tömningen i `sv3eth_open()` kvitterar 64 slottar, Linux fyller dem direkt
+    ur sin kö, och hela backloggen går till `if_input()` på en gång.
+    Ofarligt, inget att åtgärda.
+- **Flaskhalsen vid mottagning är ramfs, inte nätet:** uppladdning till
+  `/dev/null` på Falcon ger **3,36 MB/s**, till tom `/ram/` 1,2 MB/s. ramfs
+  blir dessutom långsammare ju mer den fylls (1,20 → 0,89 → 0,68 MB/s för tre
+  filer à 16 MB efter varandra, tillbaka till 1,18 när filerna tagits bort).
+  Mät nätverkshastighet mot `/dev/null` (`curl -T fil
+  'ftp://192.168.10.10/%2Fdev/null'`).
 - MiNTNet använder fördröjd TCP-kvittering (`tcpin.c`, `TCP_ACKDELAY`), så
   Falcon skickar få paket under mottagning. Kvitteringen av RX-slottar
   (`(slot<<16)|0xFFFF`) går direkt till `len_fifo` utan väntan.

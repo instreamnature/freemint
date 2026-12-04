@@ -495,10 +495,17 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
   Signaler kopplar till `objektindex<TAB>stiftindex`, där index räknas över
   block, makron, kommentarer och embedded i filordning. Nya objekt läggs
   före första `$VHDL_signal` så att befintliga index inte ändras.
-- Committat i SVN som r727 (2026-11-12). Rev 305 körs på SV3. Ej provat med kortet. Utan kortet påverkar
+- Committat i SVN som r727 (2026-11-12). Utan kortet påverkar
   bitströmmen inte tangentbordet.
-- Nästa steg: prov med kort och kabel, därefter UART-mottagare,
-  injektor och arbiter, med data från `zt_ps_axi_types_wrapper`.
+- Kortet monterat 2026-12-04: hylslist nedåt på undersidan vid JP3 (mot
+  J18, nyckel vid stift 2), stiftlist på ovansidan vid JP4 med stift 7
+  bortklippt (tangentbordskabelns nyckel). Ledningsprovat.
+- **Prov 2026-12-04 med rev 306 (som innehåller genomkopplingen från
+  rev 305):** tangentbord, mus och Caps Lock fungerar normalt i FreeMiNT
+  (texteditor). Hela vägen tangentbord → F19 → FPGA → H16 → Falcon fungerar,
+  liksom den raka vägen Falcon → tangentbord.
+- Nästa steg: UART-mottagare, injektor och arbiter i FPGA:n, med data från
+  `zt_ps_axi_types_wrapper`, och USB HID → IKBD på PetaLinux-sidan.
 
 ## MOVE16-läsfel från FPGA-DDR (0x9F-området, 2026-11-20)
 

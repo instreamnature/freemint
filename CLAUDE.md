@@ -502,10 +502,150 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
   bortklippt (tangentbordskabelns nyckel). Ledningsprovat.
 - **Prov 2026-12-04 med rev 306 (som innehåller genomkopplingen från
   rev 305):** tangentbord, mus och Caps Lock fungerar normalt i FreeMiNT
-  (texteditor). Hela vägen tangentbord → F19 → FPGA → H16 → Falcon fungerar,
-  liksom den raka vägen Falcon → tangentbord.
-- Nästa steg: UART-mottagare, injektor och arbiter i FPGA:n, med data från
-  `zt_ps_axi_types_wrapper`, och USB HID → IKBD på PetaLinux-sidan.
+  (texteditor). Hela vägen tangentbord → F19 → FPGA → H16 → Falcon fungerar.
+  Riktningen Falcon → tangentbord (`KEYBD_RX`, rakt genom kortet) är
+  **inte** provad: Falcons tangentbord har ingen Caps Lock-lampa, Caps Lock
+  sköts helt i TOS. Prov: XBIOS `Ikbdws` med `0x13` (pausa, tangentbord och
+  mus ska stanna) och sedan `0x11` (fortsätt).
+- **Design (2026-12-05, ej påbörjad i VHDL):**
+  - Nytt underschema till `zt_main`, förslagsvis `ikbd_linux_mux`, med allt
+    som rör IKBD: UART RX på `tx_orig`, FIFO:er, sammanfogare (injektor och
+    arbiter är samma block), UART TX till `f030_ikbd_tx`, senare en
+    lyssnande UART RX på `f030_ikbd_rx`. Synkvipporna flyttas dit.
+  - Ta emot och skicka vidare (store-and-forward) i stället för
+    bitgenomkoppling: 1,28 ms fördröjning, men inga krockar. 7812,5 baud
+    8N1, delare 25 600 (1 600 vid 16× översampling) på 200 MHz `axi_clk`.
+  - UART RX ger `data[7:0]` + `valid`-puls (+ `frame_err`), FIFO som egen
+    instans efter. Tangentbords-FIFO ~16 byte, Linux-FIFO ~32 × 9 bitar.
+  - Linux markerar paketslut med bit 8. Ett Linux-paket startas först när
+    hela paketet ligger i FIFO:n (räkna paketslut).
+  - Tangentbordets paket avgränsas med tabell på första byten: `0x00–0xF5`
+    1, `0xF6` 8, `0xF7` 6, `0xF8–0xFB` 3, `0xFC` 7, `0xFD` 3, `0xFE–0xFF` 2.
+    Tidsgräns för tystnad inom paket som skydd mot felräkning. Om 6301:an
+    skickar paketens bytes direkt efter varandra är okänt.
+  - Rådatalägena `0x18`/`0x19` saknar rubrikbyte och kan inte avgränsas.
+  - Register i `ps_arm_regs` med prefix `ikbd_`: TX-data 9 bitar +
+    skrivpuls, status (lediga platser, antal i lyssnar-FIFO, spillflaggor),
+    senare RX-data från lyssnaren.
+- **Skapat 2026-12-05 (ej i SVN, ej inkopplat i `zt_main`):** i
+  `F:\VHDL\SV_no_cache_rev531\` lövblocken `ikbd_uart_rx`, `ikbd_uart_tx`,
+  `ikbd_framer` (längdtabell, paketslut i bit 8, tidsgräns 20 ms,
+  `pkt_open`, statistik i µs), `ikbd_merge` och `ikbd_flags` (`.vhd` +
+  symbol-`.tve`), samt schemat `ikbd_linux_if.tve` (genererat med skript,
+  blocken behöver flyttas om i TVE och `.vhd` genereras där). Alla tre
+  FIFO:er är `fifo_fwft_2n_slv` (distribuerat RAM); dess symbol-`.tve` hade
+  generics utan `G_` och är rättad. Namnregel: signaler efter linjen
+  (`orig_ikbd_tx_*`, `sniff_ikbd_rx_*`, `ikbd_tx_*`), arkets portar mot
+  registren `linux_*`, näten i `zt_main` `ps_ikbd_*`. Lyssnaren ger
+  `linux_sniff_ikbd_rx_data` + `_valid` (FWFT), nästa byte plockas med
+  skrivpuls `linux_sniff_ikbd_rx_rd`. `linux_flags`: 0 orig-FIFO spill,
+  1 orig ramfel, 2 tidsgräns, 3 linux-FIFO spill, 4 sniff-FIFO spill,
+  5 sniff ramfel.
+- Simulerat med xsim (`tb_ikbd_linux_if.vhd` i samma katalog, mot en
+  referens-VHDL av schemat): rätt byteföljd, Linux-paket inväntar
+  tangentbordets paket, tidsgräns och lyssnare fungerar.
+- Schemat är tillsnyggat av användaren i TVE och `ikbd_linux_if.vhd`
+  genererad utan varningar (2026-12-05). Arkets generics:
+  `G_CLKS_PER_US` (200) och `G_TIMEOUT_US` (20000). UART:erna får
+  `G_CLKS_PER_US*128`. Ack-/busy-portar sitter på motsatt sida
+  (`read_ack` till höger på FIFO:erna) så att återkopplingar går rakt.
+- **Registerkarta i `ps_arm_regs` (2026-12-06, PS-adress 0x44A30000):**
+  0x00 testord `B16B00B5` (ingen drivrutin läser det), 0x04 cacheline,
+  0x08 `REVISION` (generic `G_REVISION`), 0x40 W TX-byte (bit 8 =
+  paketslut), 0x44 R antal i Linux-FIFO:n, 0x48 R sniff (7–0 byte, 8
+  giltig, 20–16 antal) / W plocka nästa, 0x4C R flaggor / W ettor
+  nollställer (`clr_mask` på `ikbd_flags`), 0x50 R luckstatistik / W
+  nollställ (`linux_gap_clr`). `REVISION` 307 i `zt_main.tve`.
+  TVE uppdaterar symbolfilen automatiskt när en `.vhd` ändras.
+- **I `zt_main.tve` (2026-12-06):** `ikbd_linux_if_i` (171, 203) till
+  vänster om `ps_arm_regs_i` (nu 212, 193, 24 × 26), med raka nät
+  `ps_ikbd_*`. Synkvipporna och deras kommentar är borttagna
+  (`ct60_dout_pll` är nu objekt 84, `ikbd_linux_if_i` objekt 85).
+  `ASYNC_REG`-raderna för de gamla vipporna i `clocks.xdc` är borttagna.
+- VHDL omgenererad i TVE, och de sex `ikbd_*.vhd` tillagda i
+  Vivado-projektet med Tcl (2026-12-06).
+- **Simulering (2026-12-06):** `tb_ikbd_linux_if.vhd` kör `ikbd_linux_if`
+  tillsammans med `ps_arm_regs` via BRAM-porten (register, byteföljd,
+  sniff, flaggor, statistik). `scripts\sim_ikbd.ps1` (fristående xsim,
+  ej Vivado-projektet) ger `scripts\out\sim_ikbd\ikbd_linux_if.wdb` +
+  `.wcfg`. Alla 21 kontroller godkända. `fcnt` i 0x44/0x48 räknar bara
+  orden i FIFO:ns minne, inte ordet som redan ligger på FWFT-utgången:
+  ledigt i Linux-FIFO:n = 32 − fcnt, väntande sniff-byte = fcnt + valid.
+  Användaren vill behålla det så (`fifo_fwft_2n_slv` ska inte ändras),
+  det står i kommentaren i `ps_arm_regs.vhd`. I `ikbd_framer` heter
+  paketets byteräknare nu `pkt_bcnt` (förut `remain`).
+- **Bygge rev 307 (2026-12-06):** `zt_main_rev307_ikbd.bit`/`.xsa`.
+  IKBD-logiken finns med (705 primitiver, ASYNC_REG på de fyra
+  synkvipporna, pinnar H16/H17/F19). Sämsta slack genom
+  `ikbd_linux_if_i` +0,152 ns (setup) och +0,074 ns (hold), genom
+  `ps_arm_regs_i` +0,215 ns. `clk_fpga_0` WNS −0,911 ns (591 ändpunkter),
+  sämre än rev 306 (≈ −0,45). De värsta vägarna är som förut från
+  bryggornas FSM till PS7 `SAXIHP*`, alltså inte IKBD-logik.
+  Nästa steg: bygge (rev 307),
+  BOOT.BIN, prov med `devmem` mot 0x44A30000. Därefter USB HID → IKBD på PetaLinux-sidan.
+- **Timinganalys rev 307 (2026-12-07)**, rapporter i
+  `F:\VHDL\mys-xc7z020-trd\scripts\out\rev307_ikbd\` (`paths100_clk_fpga_0.tsv`,
+  `paths_to_hp.tsv`, `detail_*.txt`). 591 felande ändpunkter:
+  - **`axi_clk180`** (`zt_main.vhd` ~rad 1749) = BUFG med `I => not axi_clk`.
+    Inverteraren blir en LUT1 i fabriken före en andra BUFG, så Bridge,
+    ps_dma_bridge, sblit, dvi m.fl. (≈5 000 laster, alla `falling_edge`,
+    alltså samma flank som `axi_clk`) klockas 2,2–2,9 ns senare än PS7.
+    Ut mot `SAXIHP*` återstår ≈1,3 ns (184 fel, även ren vippa med fanout 1).
+    In från PS7 hjälper skevheten: `WREADY` → 2 LUT → 17 CE i Bridge-FSM:en
+    tar 7,15 ns (PS7-pinne → fabrik ≈2,9 ns route) och klarar sig ändå inte.
+    Tas skevheten bort måste PS7-utgångarna också registreras direkt
+    (fullt registrerad slice på HP-portarna). `zt_main_internal_ct60clk.vhd`
+    har redan `axi_clk180 <= not axi_clk` utan BUFG. BUFG:n kom in i
+    SVN r697 (2023-08-08). Loggen nämner den inte. Till och med r680 var
+    det `axi_clk180 <= not axi_clk;`.
+    **Bygge `rev307_clkinv` (2026-12-07)** med ren `not` igen: Vivados
+    syntes lägger själv in en BUFG (samma namn, `axi_clk180_BUFG_inst`)
+    efter LUT1:an, så strukturen och skevheten (−2,6 ns mot HP) blev
+    desamma. WNS −0,618, 466 fel (rev 307: −0,911, 591), bara placering.
+    `set_property CLOCK_BUFFER_TYPE NONE [get_nets axi_clk180]` i
+    `clocks.xdc` (bygge `rev307_clknobufg`) hjälpte inte: syntesen lade
+    ändå in BUFG:n, och resultatet blev identiskt. Raden är borttagen.
+    **Underentitet `clk_inv_nobufg`** (`.vhd` + symbol-`.tve` i
+    `SV_no_cache_rev531`, instans `axi_clk180_bufg_i` i `zt_main`, tillagd
+    i XPR:en) med `clock_buffer_type "none"` på port och intern signal,
+    bygge `rev307_clkinvent`: attributet ignoreras också. Syntesen lägger
+    in `clk_o_BUFG_inst` efter LUT1:an (3 915 laster), skevheten mot HP
+    är −2,76 ns, och WNS −0,898 med 1 039 fel (bara placering).
+    **Löst med Tcl-krok (bygge `rev307_bufghook`, 2026-12-07):**
+    `scripts\opt_pre_clk180.tcl` som `STEPS.OPT_DESIGN.TCL.PRE` på
+    impl_1 (i XPR:en). Den tar bort BUFG:er som drivs av en inverterande
+    LUT1 från `FCLK_CLK_0_BUFG`, och `opt_design` flyttar inverteraren in
+    i 4 080 klockpinnar. Allt klockas från FCLK_CLK0-BUFG:n (≈25 000
+    laster). Mot HP nu +1,18 ns (skevhet −0,15), PS7 → bryggorna
+    +0,27 ns. `clk_fpga_0`: WNS −0,601, 121 fel, alla i
+    `axi_interconnect_0` (S00 data-FIFO i paketläge → crossbarens
+    `m_target_hot_i` R, 6 nivåer) utom 2 i sblit. Hold +0,055.
+    **Utan S00-FIFO (bygge `rev307_nofifo`, 2026-12-08):** `STRATEGY`
+    0 (Custom), `ENABLE_ADVANCED_OPTIONS` 1, `S00_HAS_DATA_FIFO` 0
+    (med `STRATEGY` 2 går FIFO:n inte att stänga av). **Sämre:** WNS
+    −1,233, 946 fel. 635 börjar direkt i PS7 (`MAXIGP0ACLK` → 6 nivåer
+    → crossbarens `m_target_hot_i` R, net 4,0 ns): FIFO:n var det enda
+    registret efter GP0. Regslice "Auto" (3) registrerar alltså inte
+    S00. Säkerhetskopia av BD före ändringen i Claudes scratchpad
+    (`design_1.bd.before_nofifo`). `validate_bd_design` faller på ett
+    gammalt fel (`clk_wiz_spdif_0/clk_in1` FREQ_HZ mot FCLK_CLK1).
+    **S00 regslice 4 ("Outer and Auto"), utan FIFO (bygge
+    `rev307_s00rs`, 2026-12-08):** bästa hittills. `clk_fpga_0` WNS
+    −0,396, 114 fel, hold +0,051, mot HP +1,83. Kvar: 54 från
+    `s00_regslice` genom crossbarens adressavkodning (13 slavar, 6
+    nivåer, net 4,0 av 5,0 ns) till `m_target_hot_i` CE, 56 från
+    `audio_formatter_0` (MM2S/S2MM), 4 från mailbox C31.
+    Säkerhetskopia av BD i nofifo-läget: `design_1.bd.nofifo` i scratchpad.
+    Torrkörning av kroken går med `open_run synth_1` (inte syntesens
+    dcp, där är IP:erna svarta lådor).
+    Förut övervägt: Tcl-krok före `opt_design` som tar bort BUFG:n, eller
+    `axi_clk` och `axi_clk180` från samma MMCM (CLKOUT0/CLKOUT1 180°),
+    där även PS7:s `SAXIHP*ACLK` och resten på 200 MHz klockas från
+    CLKOUT0.
+  - **`axi_interconnect_0`** (GP0 → 13 slavar, SAMD): regslice "Auto" (3) på
+    alla portar, inte "Outer and Auto" (4), avancerade val av, och S00 har en
+    512-djup data-FIFO i paketläge. ≈200 fel därifrån, ≈125 från
+    `audio_formatter_0`. Allt på FCLK0 200 MHz.
 
 ## MOVE16-läsfel från FPGA-DDR (0x9F-området, 2026-11-20)
 
@@ -704,8 +844,7 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
        +0,19 ns vid 89 MHz. sv3bench: **0 fel i alla pass**
        (`results/sv3b_r306_ph082p5.txt`). Styrningen av 245:orna
        (`bus_data_dir`, `bustr_en_data`, `ta_n`) och deras constraints är
-       oförändrade. Ej committat i SVN (VHDL, TVE, XDC, testbänk,
-       `ct60_phase_pll.*` oversionerade).
+       oförändrade. Committat i SVN som r728 (2026-11-25).
 - Användaren vill **inte** ändra constraints för `ta_n`, `bus_data_dir`
   och `bustr_en_data`. TA går troligen inte via någon transceiver, och
   databussen går via 74LCX245.

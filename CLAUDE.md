@@ -636,6 +636,57 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
     nivåer, net 4,0 av 5,0 ns) till `m_target_hot_i` CE, 56 från
     `audio_formatter_0` (MM2S/S2MM), 4 från mailbox C31.
     Säkerhetskopia av BD i nofifo-läget: `design_1.bd.nofifo` i scratchpad.
+    Läget `rev307_s00rs` är committat i SVN som r730.
+    **GP-sidan på 100 MHz (bygge `rev307_gp100`, 2026-12-08):** FCLK_CLK2
+    100 MHz (IO PLL) + `rst_ps7_gp100`. Flyttat dit: PS7 M_AXI_GP0 och
+    S_AXI_GP0/GP1, `axi_interconnect_0` (ACLK, S00, M00–M11),
+    `axi_mem_intercon`/`_1`, `axi_intc_0`, mailboxarnas S1_AXI,
+    `audio_formatter_0` (AXI/AXIS) och spdif (AXI/AXIS). Kvar på FCLK0:
+    HP0–3, ACP, M12 + `axi_bram_ctrl_0` (Vivado lägger in
+    `m12_couplers/auto_cc`), så `ps_arm_regs`/`ikbd_linux_if`/`zt_main`
+    är oförändrade. FCLK1 och ljudklockan (49,152 MHz) orörda.
+    `clocks.xdc`: false path `clk_fpga_2` ↔ `ct60_clk_dcm`. Resultat:
+    **`clk_fpga_0` WNS +0,003 (värst i sblit alpha-multiplikatorn),
+    `clk_fpga_2` +0,363, hold ok, 0↔2 ok.** Kvar bara de kända
+    ct60_clk_dout/dcm-vägarna (data_o_p → data_o_s, −0,32) och
+    hold på ct60-ingångarna (−0,158). FCLK2 kräver ny FSBL (BOOT.BIN)
+    **och** ny device tree (`fclk-enable`), alltså PetaLinux-bygge med
+    nya XSA:n. Committat i SVN som r731.
+    **PetaLinux med rev307_gp100 (2026-12-08):** `petalinux-config
+    --get-hw-description ~/xsa_rev307_gp100 --silentconfig`, och
+    `&clkc { fclk-enable = <0x7>; }` i `system-user.dtsi` (förut 0x3 från
+    `pcw.dtsi`). `pl.dtsi` får `clkc 17` på intc, audio_formatter,
+    mailboxarna och spdif. Obs: `images/linux/system.bit` (som
+    `bootgen_no_dtb.bif` tar) kopieras från `EXTRA_FILESLIST` i
+    `build/conf/plnxtool.conf`, som pekar på bitfilens **namn** i
+    `hw-description`. `plnxtool.conf` genereras bara om när
+    `project-spec/configs/config` ändras (hashen i `.statistics`), och
+    `copy_files()` hoppar tyst över en fil som saknas. Ny XSA med nytt
+    bitfilsnamn utan ändring i `config` ger alltså gammal `system.bit`.
+    Därför höjs `CONFIG_SUBSYSTEM_FW_VERSION` vid varje ny XSA. Den här
+    gången kopierades bitfilen in för hand och `./pl_package.sh` kördes
+    igen. BOOT.BIN md5
+    `970c5fcd5e88e53bb800c1b3a41ec5d8`, image.ub
+    `f51a7a119c8c53e36deadbff83e63c7a` (`*.rev307_gp100` på Ubuntu,
+    tidigare filer som `*.pre_gp100`). BOOT.BIN och image.ub måste bytas
+    tillsammans.
+    **Prov i hårdvara (2026-12-09):** `devmem 0xF8000190` = `0x00200500`
+    (FCLK2 = IO PLL / 5 / 2 = 100 MHz), `devmem 0x44A30000`/`0x44A30008`
+    ger `B16B00B5`/rev 307 (GP0-interconnecten och `auto_cc` fungerar).
+    Nätverket (ping åt båda håll, 4 200 paket) och sv3term i Conholio
+    fungerar. Första FreeMiNT-starten efter strömcyklingen gav
+    "Operating system killed" ungefär när skrivbordet skulle visas
+    (XaAES, ingen adress). Andra starten gick bra. Orsak okänd, troligen
+    inte klockbytet (timing klaras, och mailboxarna korsade redan förut
+    till ct60-domänen). Om det upprepas: notera kall start eller reset,
+    och prova i konsolläge för att få PC. **spdif/ljud ej provat.**
+    **Firmware 1.32.0 (2026-12-09):** kärnfragment
+    `user_2026-12-09-12-00-00.cfg` med `CONFIG_DEBUG_FS=y`, och
+    `base-files_%.bbappend` lägger till debugfs i `/etc/fstab`.
+    `cat /sys/kernel/debug/clk/clk_summary` fungerar på SV3 (provat
+    2026-12-10). image.ub md5 `7bbc2b82277f02b9e1d4a40e39ab18c8`, BOOT.BIN
+    oförändrad. Rootfs måste föras över samtidigt (nya moduler).
+    Utan debugfs: `devmem 0xF8000170/180/190` (FPGAn_CLK_CTRL).
     Torrkörning av kroken går med `open_run synth_1` (inte syntesens
     dcp, där är IP:erna svarta lådor).
     Förut övervägt: Tcl-krok före `opt_design` som tar bort BUFG:n, eller

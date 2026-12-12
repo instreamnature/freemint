@@ -581,8 +581,37 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
   `ps_arm_regs_i` +0,215 ns. `clk_fpga_0` WNS −0,911 ns (591 ändpunkter),
   sämre än rev 306 (≈ −0,45). De värsta vägarna är som förut från
   bryggornas FSM till PS7 `SAXIHP*`, alltså inte IKBD-logik.
-  Nästa steg: bygge (rev 307),
-  BOOT.BIN, prov med `devmem` mot 0x44A30000. Därefter USB HID → IKBD på PetaLinux-sidan.
+  Nästa steg: USB HID → IKBD på PetaLinux-sidan.
+- **Prov av IKBD-logiken i rev 307 (2026-12-10, `rev307_gp100`):**
+  tangentbord och mus fungerar genom store-and-forward. Statistiken
+  (0x50) gav 1 280 µs längsta lucka inom paket och 1 279 µs kortaste
+  mellan paket vid musrörelse: **6301:an skickar paketens bytes direkt
+  efter varandra.** Luckräknaren mättar vid 0xFFFF (65,5 ms), så ett
+  vanligt tangenttryck ändrar inte statistiken (0xFFFF0000 är rätt).
+  Injicering från Linux fungerar: `devmem 0x44A30040 32 0x11E` och
+  `0x19E` ger "a" på Falcon. Håller man en tangent på Falcon och
+  injicerar, stoppas upprepningen: FreeMiNT (`sys/keyboard.c`
+  `set_keyrepeat_timeout()`) stoppar upprepningen vid varje släppkod,
+  som med ett riktigt tangentbord. Ibland kommer ett extra tecken av den
+  hållna tangenten efter det injicerade, oftare när nedtryckning och
+  släpp kommer direkt efter varandra (1,3 ms) än med `sleep 0.1`
+  emellan. Troligen en kapplöpning med upprepningens root-timeout i
+  FreeMiNT. Användaren godtar det. Flagga 4 (spill i sniff-FIFO:n) är
+  satt efter varje start: Falcon skickar IKBD-kommandon vid uppstarten
+  och ingen läser sniffen.
+  **Sniffen provad 2026-12-12** (läsloop med `devmem` under
+  Ctrl-Alt-Del till XaAES): `80 01` (reset), `1B 26 12 12 21 55 16`
+  (ställ IKBD-klockan, BCD), `1C` `1C` (läs klockan), `12` (mus av),
+  `21 8F FF` (läs IKBD-minne 0x8FFF, troligen en sondering från TOS/CT60,
+  okänt vad), `08`. Därefter två gånger `08` `0B 01 01` `10` `07 00`
+  (FreeMiNT och XaAES), med `12` emellan. Alla paket är hela. Loopen
+  hinner ~27 ms per byte (två `devmem` per varv), så tidsstämplarna
+  visar inte linjens takt.
+  **Riktningen Falcon → tangentbord provad 2026-12-12** med
+  `tools/sv3ikbd/ikbdpaus.tos` (Ikbdws 0x13, väntan, 0x11) under
+  FreeMiNT: tangentbord och mus döda under pausen, tangenter tryckta
+  under pausen kom fram i Conholio efteråt, och `13`/`11` syns i
+  sniffen. **All IKBD-logik i rev 307 är därmed provad i hårdvara.**
 - **Timinganalys rev 307 (2026-12-07)**, rapporter i
   `F:\VHDL\mys-xc7z020-trd\scripts\out\rev307_ikbd\` (`paths100_clk_fpga_0.tsv`,
   `paths_to_hp.tsv`, `detail_*.txt`). 591 felande ändpunkter:

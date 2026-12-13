@@ -708,7 +708,15 @@ dequeue-koden i filen är från SV2 och fungerar inte med mailboxen.
     (XaAES, ingen adress). Andra starten gick bra. Orsak okänd, troligen
     inte klockbytet (timing klaras, och mailboxarna korsade redan förut
     till ct60-domänen). Om det upprepas: notera kall start eller reset,
-    och prova i konsolläge för att få PC. **spdif/ljud ej provat.**
+    och prova i konsolläge för att få PC.
+    **spdif provat 2026-12-13:** 1 kHz-ton
+    (`ffmpeg -f lavfi -i "sine=frequency=1000:duration=5" -ac 2 -ar 48000
+    -f alsa hw:0,0`) och en MP3 på 48 kHz spelades rent via spdif ut
+    till hemmabioförstärkaren. `aplay`/`mpg123` har tidigare inte
+    fungerat, använd ffmpeg. CPU med `-benchmark`, (utime + stime) /
+    rtime av en kärna: MP3 48 kHz 3,5 %, syntetisk ton 44,1 → 48 kHz
+    2,8 % (mest omsampling). spdif in inte provat.
+    **Därmed är hela 100 MHz-ändringen (rev307_gp100) provad i hårdvara.**
     **Firmware 1.32.0 (2026-12-09):** kärnfragment
     `user_2026-12-09-12-00-00.cfg` med `CONFIG_DEBUG_FS=y`, och
     `base-files_%.bbappend` lägger till debugfs i `/etc/fstab`.
